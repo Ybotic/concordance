@@ -55,6 +55,13 @@ def request_hash(request: Any) -> str:
     return sha256_text(canonical_json(request))
 
 
+def response_hash(content: str, tool_calls: list[dict[str, Any]]) -> str:
+    """Hash of the text alone, or of the text and the parsed tool calls when there are any."""
+    if not tool_calls:
+        return sha256_text(content)
+    return sha256_text(canonical_json({"content": content, "tool_calls": tool_calls}))
+
+
 class Normalizer:
     """Replaces every match of each pattern with PLACEHOLDER in all string values and keys."""
 
@@ -110,6 +117,7 @@ class Call:
     stage: str
     request: Any
     response_content: str
+    tool_calls: list[dict[str, Any]]
     request_hash: str = ""
     response_hash: str = ""
     raw_request_hash: str = ""
@@ -142,6 +150,43 @@ def _type_name(value: Any) -> str:
     return type(value).__name__ if value is not None else "null"
 
 
+def parse_tool_calls(value: Any, where: str) -> list[dict[str, Any]]:
+    """Validate response.tool_calls and keep what is compared: each call's name and arguments.
+
+    Arguments that are not usable JSON are kept as text under a separate key, so that they
+    never compare equal to a JSON string with the same characters.
+    """
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise InputError(f"{where}: key 'response.tool_calls' must be a list, got {_type_name(value)}")
+    out: list[dict[str, Any]] = []
+    for index, item in enumerate(value):
+        key = f"response.tool_calls[{index}]"
+        if not isinstance(item, dict):
+            raise InputError(f"{where}: key '{key}' must be a JSON object, got {_type_name(item)}")
+        if "function" not in item:
+            raise InputError(f"{where}: missing required key '{key}.function'")
+        function = item["function"]
+        if not isinstance(function, dict):
+            raise InputError(f"{where}: key '{key}.function' must be a JSON object, got {_type_name(function)}")
+        for required in ("name", "arguments"):
+            if required not in function:
+                raise InputError(f"{where}: missing required key '{key}.function.{required}'")
+        name, arguments = function["name"], function["arguments"]
+        if not isinstance(name, str) or not name:
+            raise InputError(f"{where}: key '{key}.function.name' must be a non-empty string, got {_type_name(name)}")
+        if not isinstance(arguments, str):
+            raise InputError(f"{where}: key '{key}.function.arguments' must be a string, got {_type_name(arguments)}")
+        try:
+            parsed = json.loads(arguments)
+            canonical_json(parsed).encode("utf-8")  # an escaped lone surrogate parses but cannot be hashed
+            out.append({"name": name, "arguments": parsed})
+        except ValueError:
+            out.append({"name": name, "invalid_arguments": arguments})
+    return out
+
+
 def parse_record(record: Any, where: str) -> dict[str, Any]:
     """Validate one decoded calls.jsonl line. `where` is 'path:line' for messages."""
     if not isinstance(record, dict):
@@ -166,7 +211,10 @@ def parse_record(record: Any, where: str) -> dict[str, Any]:
         raise InputError(f"{where}: key 'response' must be a JSON object, got {_type_name(response)}")
     if "content" not in response:
         raise InputError(f"{where}: missing required key 'response.content'")
+    tool_calls = parse_tool_calls(response.get("tool_calls"), where)
     content = response["content"]
+    if content is None and tool_calls:
+        content = ""  # chat APIs send null when a reply is only tool calls
     if not isinstance(content, str):
         raise InputError(f"{where}: key 'response.content' must be a string, got {_type_name(content)}")
     call_id = record.get("call_id")
@@ -181,6 +229,7 @@ def parse_record(record: Any, where: str) -> dict[str, Any]:
         "stage": stage,
         "request": request,
         "content": content,
+        "tool_calls": tool_calls,
     }
 
 
@@ -219,6 +268,10 @@ def load_run(path: Path, normalizer: Normalizer) -> Run:
             seen_sequences[rec["sequence"]] = line_no
             request = normalizer.value(rec["request"])
             content = normalizer.text(rec["content"])
+            tool_calls = [
+                {"name": normalizer.text(c["name"]), **{k: normalizer.value(c[k]) for k in c if k != "name"}}
+                for c in rec["tool_calls"]
+            ]
             calls.append(
                 Call(
                     run_id=rec["run_id"],
@@ -227,10 +280,11 @@ def load_run(path: Path, normalizer: Normalizer) -> Run:
                     stage=rec["stage"],
                     request=request,
                     response_content=content,
+                    tool_calls=tool_calls,
                     request_hash=request_hash(request),
-                    response_hash=sha256_text(content),
+                    response_hash=response_hash(content, tool_calls),
                     raw_request_hash=request_hash(rec["request"]),
-                    raw_response_hash=sha256_text(rec["content"]),
+                    raw_response_hash=response_hash(rec["content"], rec["tool_calls"]),
                 )
             )
     if run_id is None:
@@ -273,7 +327,7 @@ def load_runs(paths: list[str], normalizer: Normalizer) -> list[Run]:
 
 
 # --------------------------------------------------------------------------
-# Request text and line diffs
+# Request text, tool call text and line diffs
 # --------------------------------------------------------------------------
 
 
@@ -318,6 +372,17 @@ def request_text(request: dict[str, Any]) -> str:
             lines.append(f"{key}: {pretty[0]}")
             lines.extend(pretty[1:])
     return "\n".join(lines)
+
+
+def tool_call_lines(tool_calls: list[dict[str, Any]]) -> list[str]:
+    """Render each tool call as one line, so that line N of a diff is tool call N."""
+    lines = []
+    for call in tool_calls:
+        if "invalid_arguments" in call:
+            lines.append(f"{call['name']}(invalid JSON: {canonical_json(call['invalid_arguments'])})")
+        else:
+            lines.append(f"{call['name']}({canonical_json(call['arguments'])})")
+    return lines
 
 
 def count_differing_lines(a_lines: list[str], b_lines: list[str]) -> int:
@@ -401,7 +466,25 @@ def analyze_per_run(runs: list[Run], order: list[str]) -> list[dict[str, Any]]:
     return out
 
 
-def _repeat_stats(runs: list[Run], raw: bool) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+def _tool_call_diffs(calls: list[Call], max_diff_lines: int) -> list[dict[str, Any]]:
+    """Diff the first call's tool calls against each other distinct set of tool calls, once per set."""
+    base, *others = calls
+    base_lines = tool_call_lines(base.tool_calls)
+    seen = [base_lines]
+    out = []
+    for call in others:
+        lines = tool_call_lines(call.tool_calls)
+        if lines in seen:
+            continue
+        seen.append(lines)
+        diff, truncated = limited_diff(base_lines, lines, base.call_id, call.call_id, max_diff_lines, context=0)
+        out.append(
+            {"baseline_call_id": base.call_id, "call_id": call.call_id, "lines": diff, "truncated": truncated}
+        )
+    return out
+
+
+def _repeat_stats(runs: list[Run], raw: bool, max_diff_lines: int) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     occurrences: dict[str, list[Call]] = {}
     for run in runs:
         for call in run.calls:
@@ -422,6 +505,7 @@ def _repeat_stats(runs: list[Run], raw: bool) -> tuple[dict[str, Any], list[dict
             in_all += 1
         responses = {(c.raw_response_hash if raw else c.response_hash) for c in calls}
         if len(responses) > 1:
+            calls = sorted(calls, key=lambda c: (natural_key(c.run_id), c.sequence))
             changed.append(
                 {
                     "request_hash": key,
@@ -433,8 +517,9 @@ def _repeat_stats(runs: list[Run], raw: bool) -> tuple[dict[str, Any], list[dict
                             "call_id": c.call_id,
                             "response_hash": c.raw_response_hash if raw else c.response_hash,
                         }
-                        for c in sorted(calls, key=lambda c: (natural_key(c.run_id), c.sequence))
+                        for c in calls
                     ],
+                    "tool_call_diffs": _tool_call_diffs(calls, max_diff_lines),
                 }
             )
     stats = {
@@ -447,12 +532,12 @@ def _repeat_stats(runs: list[Run], raw: bool) -> tuple[dict[str, Any], list[dict
     return stats, changed
 
 
-def analyze_repeats(runs: list[Run], normalizer: Normalizer) -> dict[str, Any]:
-    stats, changed = _repeat_stats(runs, raw=False)
+def analyze_repeats(runs: list[Run], normalizer: Normalizer, max_diff_lines: int) -> dict[str, Any]:
+    stats, changed = _repeat_stats(runs, raw=False, max_diff_lines=max_diff_lines)
     result: dict[str, Any] = dict(stats)
     result["changed"] = changed
     if normalizer.active:
-        raw_stats, _ = _repeat_stats(runs, raw=True)
+        raw_stats, _ = _repeat_stats(runs, raw=True, max_diff_lines=max_diff_lines)
         result["without_normalization"] = raw_stats
     else:
         result["without_normalization"] = None
@@ -656,7 +741,7 @@ def analyze(
         "placeholder": PLACEHOLDER,
         "stage_order": order,
         "runs": analyze_per_run(runs, order),
-        "repeated_requests": analyze_repeats(runs, normalizer),
+        "repeated_requests": analyze_repeats(runs, normalizer, max_diff_lines),
         "near_identical": near,
         "unpaired": unpaired,
         "stages": analyze_stages(runs, order, max_diff_lines),
@@ -768,6 +853,17 @@ def render_markdown(result: dict[str, Any]) -> str:
             rows.append([short(item["request_hash"]), item["stage"], str(item["distinct_responses"]), occ])
         out += _table(["request", "stage", "distinct responses", "call=response"], rows)
         out.append("")
+        for item in rep["changed"]:
+            for d in item["tool_call_diffs"]:
+                out.append(f"### {item['stage']}: tool calls in {d['baseline_call_id']} vs {d['call_id']}")
+                out.append("")
+                out.append("Each line is one tool call; `@@` line numbers are positions in the reply.")
+                out.append("")
+                out += _fence(d["lines"])
+                if d["truncated"]:
+                    out.append("")
+                    out.append(f"Diff truncated after {result['max_diff_lines']} changed lines.")
+                out.append("")
 
     # 3. Near-identical
     out += ["## 3. Near-identical requests", ""]

@@ -32,7 +32,8 @@ named as the committed result with `--final`.
   },
   "response": {
     "content": "...",
-    "finish_reason": "stop"
+    "finish_reason": "stop",
+    "tool_calls": []
   }
 }
 ```
@@ -45,7 +46,10 @@ named as the committed result with `--final`.
 | `stage` | string | yes | Pipeline stage that made the call. Matches the `stages/<stage>.json` name when the stage writes an artifact. |
 | `request` | object | yes | The OpenAI-style chat request body, minus anything the comparison should ignore (API keys, request timestamps, tracing headers). |
 | `response` | object | yes | Must contain `content`. |
-| `response.content` | string | yes | The full text the model returned. |
+| `response.content` | string or null | yes | The full text the model returned. May be null only when `response.tool_calls` is not empty; null then counts as empty text. |
+| `response.tool_calls` | array or null | no | The tool calls the model returned, in order, in the OpenAI chat format. Missing, null and `[]` all mean no tool calls. |
+| `response.tool_calls[i].function.name` | string | yes, per tool call | Name of the tool. |
+| `response.tool_calls[i].function.arguments` | string | yes, per tool call | The arguments as the JSON text the model wrote. Text that is not valid JSON is allowed. |
 | `response.finish_reason` | string | no | Recorded for reference; not compared. |
 
 Extra keys anywhere in a record are allowed and ignored, except inside
@@ -57,15 +61,24 @@ Extra keys anywhere in a record are allowed and ignored, except inside
   `json.dumps(request, sort_keys=True, separators=(",", ":"), ensure_ascii=False)`,
   encoded as UTF-8. Key order in the captured file does not matter; any change
   to a value, including whitespace inside a prompt, does.
-- Response identity: SHA-256 of `response.content` encoded as UTF-8.
+- Response identity, no tool calls: SHA-256 of `response.content` encoded as
+  UTF-8.
+- Response identity, with tool calls: SHA-256 of the canonical JSON of the
+  content together with each tool call's name and arguments, in order.
+  Arguments are parsed as JSON first, so their key order and spacing do not
+  matter. Arguments that cannot be parsed are compared as the raw string.
+  Other keys, including the tool call `id`, are ignored because the id is
+  generated for every call.
 - Stage artifact identity: SHA-256 of the canonical JSON of the parsed
   artifact, using the same `json.dumps` arguments. Formatting and key order in
   the file do not matter.
 
 With `--normalize-regex`, every match of each pattern is replaced with
 `<normalized>` in all string values and object keys of the request, in
-`response.content`, and in all string values and object keys of stage
-artifacts, before the hashes above are computed.
+`response.content`, in tool names, in all string values and object keys of
+parsed tool call arguments (or the raw string if they cannot be parsed), and
+in all string values and object keys of stage artifacts, before the hashes
+above are computed. Numbers are not masked.
 
 ## Rendered request text
 

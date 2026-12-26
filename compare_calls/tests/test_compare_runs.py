@@ -367,6 +367,41 @@ class MalformedInput(TempCase):
         record["response"] = {"finish_reason": "stop"}
         self.assertIn("'response.content'", self._error(json.dumps(record)))
 
+    def test_null_content_without_tool_calls(self) -> None:
+        for extra in ({}, {"tool_calls": None}, {"tool_calls": []}):
+            with self.subTest(extra=extra):
+                self.runs.root = Path(self._tmp.name) / repr(extra)
+                record = {"run_id": "run_1", **call(1, "s", "c", "c")}
+                record["response"] = {"content": None, **extra}
+                self.assertIn("key 'response.content' must be a string, got null", self._error(json.dumps(record)))
+
+    def test_malformed_tool_calls(self) -> None:
+        good = {"function": {"name": "f", "arguments": "{}"}}
+        cases = [
+            ({"a": 1}, "key 'response.tool_calls' must be a list, got dict"),
+            ([good, "f"], "key 'response.tool_calls[1]' must be a JSON object, got str"),
+            ([{"id": "x"}], "missing required key 'response.tool_calls[0].function'"),
+            ([{"function": None}], "key 'response.tool_calls[0].function' must be a JSON object, got null"),
+            ([{"function": {"arguments": "{}"}}], "missing required key 'response.tool_calls[0].function.name'"),
+            (
+                [{"function": {"name": "", "arguments": "{}"}}],
+                "key 'response.tool_calls[0].function.name' must be a non-empty string, got str",
+            ),
+            ([{"function": {"name": "f"}}], "missing required key 'response.tool_calls[0].function.arguments'"),
+            (
+                [{"function": {"name": "f", "arguments": {}}}],
+                "key 'response.tool_calls[0].function.arguments' must be a string, got dict",
+            ),
+        ]
+        for index, (tool_calls, expected) in enumerate(cases):
+            with self.subTest(expected=expected):
+                self.runs.root = Path(self._tmp.name) / str(index)
+                record = {"run_id": "run_1", **call(1, "s", "c", "c")}
+                record["response"]["tool_calls"] = tool_calls
+                message = self._error(json.dumps(record))
+                self.assertIn("calls.jsonl:1: ", message)
+                self.assertIn(expected, message)
+
     def test_duplicate_sequence(self) -> None:
         line = json.dumps({"run_id": "run_1", **call(1, "s", "c", "c")})
         self.assertIn("already used on line 1", self._error(line + "\n" + line + "\n"))
@@ -394,6 +429,117 @@ class MalformedInput(TempCase):
         dirs2 = [self.runs.write(r, [call(7, "s", f"c {r}", "c")]) for r in ("run_a", "run_b")]
         near = cr.analyze(dirs2)["near_identical"]
         self.assertEqual(near[0]["baseline_call_id"], "run_a-7")
+
+
+class ToolCalls(TempCase):
+    def _call(self, content: object, *tools: tuple[str, str], call_id: str = "call_1") -> dict:
+        item = call(1, "decide", "Decide loan application 1.", "")
+        item["response"] = {
+            "content": content,
+            "finish_reason": "tool_calls",
+            "tool_calls": [
+                {"id": f"{call_id}_{i}", "type": "function", "function": {"name": name, "arguments": arguments}}
+                for i, (name, arguments) in enumerate(tools)
+            ],
+        }
+        return item
+
+    def _compare(self, a: dict, b: dict, **kwargs: object) -> dict:
+        return cr.analyze([self.runs.write("run_1", [a]), self.runs.write("run_2", [b])], **kwargs)
+
+    def _changed(self, a: dict, b: dict, **kwargs: object) -> int:
+        return self._compare(a, b, **kwargs)["repeated_requests"]["repeated_with_changed_output"]
+
+    def test_different_arguments_are_reported_with_the_call_that_changed(self) -> None:
+        for content in ("", None):
+            with self.subTest(content=content):
+                self.runs.root = Path(self._tmp.name) / repr(content)
+                result = self._compare(
+                    self._call(content, ("decide_loan", '{"decision": "approve"}')),
+                    self._call(content, ("decide_loan", '{"decision": "deny"}')),
+                )
+                self.assertEqual(result["repeated_requests"]["repeated_with_changed_output"], 1)
+                report = cr.render_markdown(result)
+                self.assertIn('-decide_loan({"decision":"approve"})', report)
+                self.assertIn('+decide_loan({"decision":"deny"})', report)
+
+    def test_different_tool_name_is_reported(self) -> None:
+        self.assertEqual(self._changed(self._call("", ("approve", "{}")), self._call("", ("deny", "{}"))), 1)
+
+    def test_different_text_with_same_tool_calls_is_reported(self) -> None:
+        result = self._compare(self._call("a", ("f", "{}")), self._call("b", ("f", "{}")))
+        self.assertEqual(result["repeated_requests"]["repeated_with_changed_output"], 1)
+        self.assertEqual(result["repeated_requests"]["changed"][0]["tool_call_diffs"], [])
+
+    def test_tool_call_against_text_reply_is_reported(self) -> None:
+        a = call(1, "decide", "Decide loan application 1.", "")
+        self.assertEqual(self._changed(a, self._call("", ("f", "{}"))), 1)
+
+    def test_id_alone_does_not_matter(self) -> None:
+        tool = ("decide_loan", '{"decision": "approve"}')
+        self.assertEqual(self._changed(self._call("", tool, call_id="x"), self._call("", tool, call_id="y")), 0)
+
+    def test_null_and_empty_content_are_the_same_text(self) -> None:
+        self.assertEqual(self._changed(self._call(None, ("f", "{}")), self._call("", ("f", "{}"))), 0)
+
+    def test_argument_key_order_and_spacing_do_not_matter(self) -> None:
+        a = self._call(None, ("f", '{"a": 1, "b": {"c": 2, "d": 3}}'))
+        b = self._call(None, ("f", '{"b":{"d":3,"c":2},"a":1}'))
+        self.assertEqual(self._changed(a, b), 0)
+
+    def test_invalid_json_arguments_compare_as_raw_text(self) -> None:
+        cut_off = '{"decision": "app'
+        cases = [(cut_off, cut_off, 0), (cut_off, '{"decision":"app', 1), ("approve", '"approve"', 1)]
+        for index, (a, b, expected) in enumerate(cases):
+            with self.subTest(a=a, b=b):
+                self.runs.root = Path(self._tmp.name) / str(index)
+                self.assertEqual(self._changed(self._call(None, ("f", a)), self._call(None, ("f", b))), expected)
+
+    def test_arguments_with_a_lone_surrogate_compare_as_raw_text(self) -> None:
+        a, b = self._call(None, ("f", '{"a": "\\ud83d"}')), self._call(None, ("f", '{"a": "\\ud83e"}'))
+        self.assertEqual(self._changed(a, b), 1)
+
+    def test_only_the_changed_call_of_two_is_shown(self) -> None:
+        result = self._compare(
+            self._call(None, ("lookup", '{"id": 1}'), ("decide", '{"ok": true}')),
+            self._call(None, ("lookup", '{"id": 1}'), ("decide", '{"ok": false}')),
+        )
+        diff = result["repeated_requests"]["changed"][0]["tool_call_diffs"][0]
+        self.assertEqual((diff["baseline_call_id"], diff["call_id"]), ("run_1-1", "run_2-1"))
+        self.assertEqual(diff["lines"][2:], ["@@ -2 +2 @@", '-decide({"ok":true})', '+decide({"ok":false})'])
+
+    def test_order_of_tool_calls_matters(self) -> None:
+        a, b = ("lookup", "{}"), ("decide", "{}")
+        self.assertEqual(self._changed(self._call(None, a, b), self._call(None, b, a)), 1)
+
+    def test_each_distinct_set_of_tool_calls_is_shown_once(self) -> None:
+        dirs = [
+            self.runs.write(f"run_{i}", [self._call(None, ("f", arguments))])
+            for i, arguments in enumerate(("1", "2", "2", "1", "3"), start=1)
+        ]
+        diffs = cr.analyze(dirs)["repeated_requests"]["changed"][0]["tool_call_diffs"]
+        self.assertEqual([d["call_id"] for d in diffs], ["run_2-1", "run_5-1"])
+
+    def test_normalisation_covers_names_and_arguments(self) -> None:
+        a = self._call(None, ("decide_a1", '{"key_a1": "ref a1"}'), ("f", "cut off a1"))
+        b = self._call(None, ("decide_b2", '{"key_b2": "ref b2"}'), ("f", "cut off b2"))
+        dirs = [self.runs.write("run_1", [a]), self.runs.write("run_2", [b])]
+        self.assertEqual(cr.analyze(dirs)["repeated_requests"]["repeated_with_changed_output"], 1)
+        rep = cr.analyze(dirs, normalize=[r"[ab]\d"])["repeated_requests"]
+        self.assertEqual(rep["repeated_with_changed_output"], 0)
+        self.assertEqual(rep["without_normalization"]["repeated_with_changed_output"], 1)
+
+    def test_text_only_hash_is_unchanged(self) -> None:
+        for extra in ({}, {"tool_calls": None}, {"tool_calls": []}):
+            with self.subTest(extra=extra):
+                record = {"run_id": "run_1", **call(1, "s", "c", "answer A")}
+                record["response"].update(extra)
+                self.runs.root = Path(self._tmp.name) / repr(extra)
+                run = cr.load_run(Path(self.runs.write_raw("run_1", json.dumps(record))), cr.Normalizer([]))
+                # SHA-256 of the UTF-8 bytes of "answer A", written out so the identity cannot drift.
+                expected = "63992b1ee060a416f2830d955e143153382fc4e6672b983758b37ac23d71a14c"
+                self.assertEqual(run.calls[0].response_hash, expected)
+                self.assertEqual(run.calls[0].raw_response_hash, expected)
 
 
 class Examples(unittest.TestCase):

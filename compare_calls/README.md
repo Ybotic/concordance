@@ -6,7 +6,9 @@ committed, and reports:
 
 1. Calls per run and per stage.
 2. Requests that were byte-identical across runs, and how many of those got
-   more than one distinct response.
+   more than one distinct response. A response is its text plus any tool calls
+   (name and arguments, in order). When the tool calls changed, a diff shows
+   which ones.
 3. Requests that were almost identical: same stage, same position (or best
    line-similarity match), different text. For each pair, the number of
    differing lines and a unified diff of the first N of them.
@@ -84,7 +86,8 @@ answer; it is not a measured model output.
 
 `--normalize-regex` masks per-run values so that requests differing only in
 those values count as identical. Matches are replaced with `<normalized>` in
-request strings and keys, in response text, and in stage artifacts. When
+request strings and keys, in response text, in tool call names and arguments,
+and in stage artifacts. When
 normalisation is on, item 2 also prints the counts without normalisation.
 
 ```
@@ -122,15 +125,18 @@ class CapturingClient:
 
     def chat(self, stage, **request):
         choice = self.client.chat.completions.create(**request).choices[0]
+        tool_calls = [call.model_dump() for call in choice.message.tool_calls or []]
         with self.lock, open(os.path.join(self.dir, "calls.jsonl"), "a", encoding="utf-8") as f:
             self.seq += 1
             f.write(json.dumps({"run_id": self.run_id, "sequence": self.seq, "stage": stage, "request": request,
-                "response": {"content": choice.message.content, "finish_reason": choice.finish_reason}}) + "\n")
-        return choice.message.content
+                "response": {"content": choice.message.content, "finish_reason": choice.finish_reason,
+                             "tool_calls": tool_calls}}) + "\n")
+        return choice.message
 ```
 
 Call `client.chat("interpret", model=..., messages=..., temperature=...)` in
-place of `chat.completions.create`, and write each stage's committed output
+place of `chat.completions.create`; it returns the message, with `content` and
+`tool_calls`. Write each stage's committed output
 with `json.dump` to `<run_dir>/stages/<stage>.json`.
 
 Notes on the wrapper:
@@ -144,6 +150,9 @@ Notes on the wrapper:
   do not match, so this does not produce false differences. Stage order is
   taken from the first sequence of each stage; use `--stage-order` if stages
   overlap.
+- If a request includes earlier tool calls, their generated ids are part of the
+  request identity and make otherwise equal requests differ. Mask them with
+  `--normalize-regex`, using a pattern that matches your server's ids.
 - The captured files contain your prompts and model outputs. Review them
   before sharing.
 

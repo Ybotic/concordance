@@ -563,6 +563,16 @@ class Examples(unittest.TestCase):
         self.assertEqual(rep["repeated_in_all_runs"], rep["distinct_requests"])
         self.assertEqual(rep["repeated_with_changed_output"], 0)
 
+    def test_tool_calls(self) -> None:
+        result = cr.analyze(self._runs("tool_calls"))
+        changed = result["repeated_requests"]["changed"]
+        self.assertEqual(len(changed), 1)
+        hashes = [o["response_hash"] for o in changed[0]["occurrences"]]
+        self.assertEqual(hashes[0], hashes[2])
+        self.assertNotEqual(hashes[0], hashes[1])
+        report = (EXAMPLES / "tool_calls" / "REPORT.md").read_text(encoding="utf-8")
+        self.assertEqual(cr.render_markdown(result), report)
+
     def test_output_is_deterministic_and_independent_of_argument_order(self) -> None:
         runs = self._runs("random_ids")
         first = cr.render_markdown(cr.analyze(runs, final="commit"))

@@ -57,10 +57,10 @@ item 4. The same inputs always produce the same report.
 
 ## Examples
 
-`examples/` holds two hand-written sets of three runs each over a toy office
-policy document (working hours, meeting rooms, kitchen). There are no real
-prompts or model outputs in them. Each run has a `parse` call, three
-`interpret` calls (one per section) and a `commit` call.
+`examples/` holds three hand-written sets of three runs each. There are no real
+prompts or model outputs in them. The first two are over a toy office policy
+document (working hours, meeting rooms, kitchen); each run has a `parse` call,
+three `interpret` calls (one per section) and a `commit` call.
 
 - `examples/random_ids/`: each run prints a different random 16-hex-digit
   section id into the `interpret` prompts. Those requests differ in exactly one
@@ -70,12 +70,18 @@ prompts or model outputs in them. Each run has a `parse` call, three
 - `examples/aliased_ids/`: the prompts use `section_1`, `section_2`,
   `section_3`. All requests, responses and artifacts are identical across
   runs. Report: `examples/aliased_ids/REPORT.md`.
+- `examples/tool_calls/`: one `decide` call per run on a made-up loan
+  application, answered only with a tool call. `run_2` calls `decide_loan` with
+  `deny` and the others with `approve`, so the request is reported as changed.
+  `run_3` differs from `run_1` only in tool call id and argument key order,
+  which do not count. Report: `examples/tool_calls/REPORT.md`.
 
 To regenerate the reports, from `examples/`:
 
 ```
 python ../compare_runs.py random_ids/run_1 random_ids/run_2 random_ids/run_3 --final commit --out random_ids/REPORT.md
 python ../compare_runs.py aliased_ids/run_1 aliased_ids/run_2 aliased_ids/run_3 --final commit --out aliased_ids/REPORT.md
+python ../compare_runs.py tool_calls/run_1 tool_calls/run_2 tool_calls/run_3 --out tool_calls/REPORT.md
 ```
 
 The example responses are written by hand. In the random-id set, the dropped
